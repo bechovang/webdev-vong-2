@@ -46,6 +46,16 @@ function detectIntent(message: string): ChatIntent {
       'tre khong',
       'do ket',
       'co nen doi',
+      'di sau',
+      'di muon',
+      'nua gio',
+      '15 phut',
+      '30 phut',
+      '60 phut',
+      'nua ti',
+      'mot ti nua',
+      'cho them',
+      'doi sang',
     ])
   ) {
     return 'departure_recommendation';
@@ -144,24 +154,81 @@ function handleDepartureRecommendation(context: ChatClientContext): ChatResponse
     };
   }
 
-  const best = advice.best;
-  const rec = advice.recommendation;
-  const delayMin = Math.max(0, Math.round((best.delaySeconds ?? 0) / 60));
-  const riskLabel = riskToVietnamese(best.riskLevel);
-  const actions: ChatAction[] = [];
+  const { recommendation } = advice;
+  const options = [...recommendation.options].sort(
+    (a, b) => a.departureOffsetMinutes - b.departureOffsetMinutes,
+  );
 
-  let answer: string;
-  if (best.departureOffsetMinutes === 0 && best.recommended) {
-    answer = `Nên đi ngay bây giờ. Đây là mốc tốt nhất hiện tại, dự kiến trễ khoảng ${delayMin} phút và mức rủi ro ${riskLabel}.`;
-  } else if (best.departureOffsetMinutes > 0) {
-    answer = `Khuyến nghị dời giờ xuất phát sang +${best.departureOffsetMinutes} phút. Khi đó thời gian trễ dự kiến khoảng ${delayMin} phút và mức rủi ro ${riskLabel}.`;
-    actions.push({ type: 'set_departure_offset', offsetMinutes: best.departureOffsetMinutes });
+  const currentOffset = context.timeSelection.offsetMinutes ?? 0;
+  const currentOption =
+    options.find((o) => o.departureOffsetMinutes === currentOffset) ?? options[0];
+
+  // So sánh: mốc nào ít trễ / ít kẹt nhất trong các mốc sau mốc hiện tại
+  const leastDelayOption = [...options].sort(
+    (a, b) => a.delaySeconds - b.delaySeconds || a.departureOffsetMinutes - b.departureOffsetMinutes,
+  )[0];
+
+  const actions: ChatAction[] = [];
+  const lines: string[] = [];
+
+  for (const option of options) {
+    const label =
+      option.departureOffsetMinutes === 0
+        ? 'Đi ngay (bây giờ)'
+        : `Đi sau +${option.departureOffsetMinutes} phút`;
+    const parts = [
+      `${label}: dự kiến ${formatDuration(option.predictedDurationSeconds)}, trễ ${formatDelay(option.delaySeconds)}, rủi ro ${riskToVietnamese(option.riskLevel)}, điểm kẹt ${option.congestionScore.toFixed(2)}`,
+    ];
+    if (option.recommended) parts.push('← khuyến nghị');
+    if (option.tradeOff) parts.push(`(${option.tradeOff})`);
+    lines.push(`- ${parts.join(' ')}`);
+  }
+
+  const gapMin = Math.round(
+    (leastDelayOption.delaySeconds - currentOption.delaySeconds) / 60,
+  );
+  const delayMin = Math.max(0, Math.round((currentOption.delaySeconds ?? 0) / 60));
+
+  let conclusion: string;
+  if (currentOption.recommended) {
+    if (leastDelayOption.departureOffsetMinutes > currentOffset && gapMin >= 1) {
+      conclusion = `Nếu bạn đợi thêm ${leastDelayOption.departureOffsetMinutes} phút nữa mới đi thì tuyến sẽ đỡ trễ/kẹt hơn: trễ giảm từ ${formatDelay(currentOption.delaySeconds)} xuống ${formatDelay(leastDelayOption.delaySeconds)} (giảm khoảng ${gapMin} phút), rủi ro ${riskToVietnamese(leastDelayOption.riskLevel)}. Tuy nhiên đi ngay vẫn là lựa chọn được khuyến nghị hiện tại.`;
+    } else {
+      conclusion = `Nên đi ngay bây giờ. Với giờ này trễ dự kiến khoảng ${delayMin} phút và rủi ro ${riskToVietnamese(currentOption.riskLevel)} — các mốc sau không tốt hơn.`;
+    }
   } else {
-    const better = rec.options.find((option) => option.recommended && option.departureOffsetMinutes > 0);
-    const betterOffset = better?.departureOffsetMinutes ?? 30;
-    answer = `Chưa nên đi ngay. Nếu dời sang +${betterOffset} phút thì tuyến sẽ đỡ kẹt hơn và ổn định hơn.`;
+    // Ưu tiên mốc khuyến nghị nếu nó sau mốc hiện tại và thật sự ít trễ hơn
+    const recommendedOffset = recommendation.recommendedDepartureOffsetMinutes;
+    const recommendedOption = options.find((o) => o.departureOffsetMinutes === recommendedOffset);
+    const betterOffset =
+      recommendedOffset > currentOffset &&
+      recommendedOption &&
+      recommendedOption.delaySeconds <= currentOption.delaySeconds
+        ? recommendedOffset
+        : leastDelayOption.departureOffsetMinutes > currentOffset
+          ? leastDelayOption.departureOffsetMinutes
+          : recommendedOffset || 15;
+    const targetOption =
+      options.find((o) => o.departureOffsetMinutes === betterOffset) ?? leastDelayOption;
+    conclusion = `Chưa nên đi ngay. Nếu đợi thêm ${betterOffset} phút mới đi thì tuyến đỡ kẹt hơn: trễ giảm xuống ${formatDelay(targetOption.delaySeconds)}, rủi ro ${riskToVietnamese(targetOption.riskLevel)}.`;
     actions.push({ type: 'set_departure_offset', offsetMinutes: betterOffset });
   }
+
+  const routeLine = [
+    `Tuyến ${context.origin.label ?? 'điểm đi'} → ${context.destination.label ?? 'điểm đến'}`,
+    `quãng đường ${formatDistance(recommendation.route.distanceMeters)}`,
+  ]
+    .join(', ');
+
+  const answer = [
+    `So sánh giờ xuất phát cho ${routeLine}:`,
+    ...lines,
+    '',
+    conclusion,
+    recommendation.summary ? `Ghi chú: ${recommendation.summary}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   return { answer, intent: 'departure_recommendation', actions };
 }
@@ -379,48 +446,104 @@ function handleRouteCreation(originalMessage: string, normalizedMessage: string)
 function handleGeneralHelp(context: ChatClientContext): ChatResponse {
   const hasRoute = (context.alternativeRoutes?.length ?? 0) > 0;
 
+  const parts: string[] = [
+    'Tôi có thể giúp bạn:',
+    '- Tư vấn nên đi ngay hay dời sang +15, +30, +60 phút',
+    '- So sánh các tuyến và chọn tuyến ít kẹt hơn',
+    '- Giải thích vì sao SmartRoute chọn tuyến hiện tại',
+    '- Tóm tắt giao thông trong khung nhìn',
+    '- Liệt kê các hotspot đang đáng chú ý',
+    hasRoute
+      ? '- Bạn cũng có thể hỏi: "vì sao chọn tuyến này?" hoặc "nên đi bây giờ không?"'
+      : '- Bạn có thể bắt đầu bằng câu: "đi từ chợ Bến Thành đến sân bay Tân Sơn Nhất"',
+  ];
+
+  const actions: ChatAction[] | undefined = hasRoute ? undefined : [{ type: 'open_route_panel' }];
+
+  // Chủ động tư vấn giờ đi nếu đã có tuyến và khuyến nghị
+  const advice = getDepartureAdvice(context);
+  if (advice?.best) {
+    const currentOffset = context.timeSelection.offsetMinutes ?? 0;
+    const current =
+      advice.recommendation.options.find((o) => o.departureOffsetMinutes === currentOffset) ??
+      advice.best;
+    const betterLater = [...advice.recommendation.options]
+      .filter((o) => o.departureOffsetMinutes > currentOffset)
+      .sort((a, b) => a.delaySeconds - b.delaySeconds)[0];
+
+    const delayMin = Math.max(0, Math.round((current.delaySeconds ?? 0) / 60));
+    let tip: string;
+    if (current.recommended) {
+      tip = `Với tuyến hiện tại, nên đi ngay: trễ dự kiến ~${delayMin} phút, rủi ro ${riskToVietnamese(current.riskLevel)}.`;
+    } else if (betterLater) {
+      tip = `Với tuyến hiện tại, chưa nên đi ngay — đợi thêm ${betterLater.departureOffsetMinutes} phút thì tuyến sẽ đỡ kẹt hơn (trễ giảm còn ${formatDelay(betterLater.delaySeconds)}).`;
+    } else {
+      tip = `Với tuyến hiện tại, mốc tốt nhất là +${advice.best.departureOffsetMinutes} phút: trễ ~${Math.max(0, Math.round((advice.best.delaySeconds ?? 0) / 60))} phút, rủi ro ${riskToVietnamese(advice.best.riskLevel)}.`;
+    }
+    parts.push('', tip);
+    parts.push('Hỏi "nên đi lúc nào?" để xem so sánh chi tiết các mốc giờ.');
+  }
+
   return {
-    answer: [
-      'Tôi có thể giúp bạn:',
-      '- Tư vấn nên đi ngay hay dời sang +15, +30, +60 phút',
-      '- So sánh các tuyến và chọn tuyến ít kẹt hơn',
-      '- Giải thích vì sao SmartRoute chọn tuyến hiện tại',
-      '- Tóm tắt giao thông trong khung nhìn',
-      '- Liệt kê các hotspot đang đáng chú ý',
-      hasRoute
-        ? '- Bạn cũng có thể hỏi: "vì sao chọn tuyến này?" hoặc "nên đi bây giờ không?"'
-        : '- Bạn có thể bắt đầu bằng câu: "đi từ chợ Bến Thành đến sân bay Tân Sơn Nhất"',
-    ].join('\n'),
+    answer: parts.join('\n'),
     intent: 'general_help',
-    actions: hasRoute ? undefined : [{ type: 'open_route_panel' }],
+    actions,
   };
 }
 
 function parseRouteRequest(originalMessage: string, normalizedMessage: string) {
-  const source = /(?:di|toi|tim duong|route)?\s*tu\s+(.+?)\s+(?:den|toi|sang)\s+(.+)/i.exec(
-    normalizedMessage,
-  );
+  // detectIntent passes diacritics-stripped text, so try both the original
+  // (with "từ/đi/đến") and the ASCII form ("tu/di/den")
+  const variants = [originalMessage.trim(), normalizedMessage.trim(), normalizeText(originalMessage.trim())];
 
-  if (!source) {
-    return null;
-  }
+  for (const text of variants) {
+    if (!text) continue;
 
-  const originalLower = originalMessage.toLowerCase();
-  const startIndex = originalLower.indexOf('từ');
-  if (startIndex >= 0) {
-    const originalMatch = /từ\s+(.+?)\s+(?:đến|tới|sang)\s+(.+)/i.exec(originalMessage);
-    if (originalMatch) {
-      return {
-        origin: cleanRouteQuery(originalMatch[1]),
-        destination: cleanRouteQuery(originalMatch[2]),
-      };
+    // Mẫu 1: "từ X đến Y" / "tu X den Y" / "từ X đi Y"...
+    const tuMatch = /(?:từ|tu)\s+(.+?)\s+(?:đến|tới|sang|đi|den|toi|di)\s+(.+)/i.exec(text);
+    if (tuMatch) {
+      const origin = cleanRouteQuery(tuMatch[1]);
+      const destination = cleanRouteQuery(tuMatch[2]);
+      if (isValidRouteQuery(origin) && isValidRouteQuery(destination)) {
+        return { origin, destination };
+      }
+    }
+
+    // Mẫu 2: "X đi Y" (không có "từ") — vd: "102 Đặng Văn Bi đi ĐH KHTN"
+    const diMatch = /(?:^|\s)(.+?)\s+(?:đi|di)\s+(.+)/i.exec(text);
+    if (diMatch) {
+      const origin = cleanRouteQuery(diMatch[1]);
+      const destination = cleanRouteQuery(diMatch[2]);
+      if (isValidRouteQuery(origin) && isValidRouteQuery(destination)) {
+        return { origin, destination };
+      }
+    }
+
+    // Mẫu 3: "X đến Y" / "X tới Y" / "X sang Y"
+    const denMatch = /(?:^|\s)(.+?)\s+(?:đến|tới|sang|den|toi)\s+(.+)/i.exec(text);
+    if (denMatch) {
+      const origin = cleanRouteQuery(denMatch[1]);
+      const destination = cleanRouteQuery(denMatch[2]);
+      if (isValidRouteQuery(origin) && isValidRouteQuery(destination)) {
+        return { origin, destination };
+      }
     }
   }
 
-  return {
-    origin: cleanRouteQuery(source[1]),
-    destination: cleanRouteQuery(source[2]),
-  };
+  return null;
+}
+
+/** Loại bỏ các từ nghi vấn/giao tiếp bị bắt nhầm làm điểm xuất phát */
+const GENERIC_ORIGIN_WORDS = new Set([
+  'nên', 'co', 'the', 'thế', 'vay', 'vậy', 'gi', 'gì', 'sao', 'hoi', 'hỏi',
+  'xin', 'ban', 'bạn', 'toi', 'tôi', 'minh', 'mình', 'khi', 'nao', 'nào',
+]);
+
+function isValidRouteQuery(value: string) {
+  if (!value || value.length < 2 || value.length > 80) return false;
+  const firstWord = value.split(/\s+/)[0].toLowerCase();
+  if (GENERIC_ORIGIN_WORDS.has(firstWord)) return false;
+  return true;
 }
 
 function cleanRouteQuery(value: string) {

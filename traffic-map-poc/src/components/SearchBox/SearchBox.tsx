@@ -111,9 +111,25 @@ export const SearchBox: React.FC<SearchBoxProps> = ({
 
       if (resolvedOrigin && resolvedDestination) {
         onRoute(resolvedOrigin, resolvedDestination);
+        window.dispatchEvent(
+          new CustomEvent('smartroute:chat-system', {
+            detail: `Đã tự tạo tuyến: ${resolvedOrigin.label} → ${resolvedDestination.label}. Đang tính đường trên bản đồ...`,
+          }),
+        );
       } else {
         setActiveField(!resolvedOrigin ? 'origin' : 'destination');
         setFocused(true);
+        const missing = [
+          !resolvedOrigin ? `điểm đi "${originQuery}"` : null,
+          !resolvedDestination ? `điểm đến "${destinationQuery}"` : null,
+        ]
+          .filter(Boolean)
+          .join(' và ');
+        window.dispatchEvent(
+          new CustomEvent('smartroute:chat-system', {
+            detail: `Không tìm thấy ${missing} trong dữ liệu. Bạn nhập lại hoặc chọn từ gợi ý trong bảng Tìm đường nhé.`,
+          }),
+        );
       }
     };
 

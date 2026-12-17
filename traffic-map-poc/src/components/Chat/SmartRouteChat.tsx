@@ -38,6 +38,17 @@ export const SmartRouteChat: React.FC<SmartRouteChatProps> = ({ context, onActio
     }
   }, [open]);
 
+  // Nhận báo cáo kết quả từ việc auto-fill route (SearchBox) để hiển thị trong chat
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (!detail) return;
+      setMessages((prev) => [...prev, { role: 'assistant', content: detail }]);
+    };
+    window.addEventListener('smartroute:chat-system', handler);
+    return () => window.removeEventListener('smartroute:chat-system', handler);
+  }, []);
+
   const sendMessage = useCallback(
     async (text: string) => {
       if (!text.trim() || loading) return;
@@ -61,6 +72,12 @@ export const SmartRouteChat: React.FC<SmartRouteChatProps> = ({ context, onActio
           actions: data.actions,
         };
         setMessages((prev) => [...prev, botMsg]);
+
+        // Auto-execute route creation immediately — the button stays as a retry
+        const fillAction = data.actions?.find((a) => a.type === 'fill_route');
+        if (fillAction) {
+          onAction?.(fillAction);
+        }
       } catch {
         setMessages((prev) => [
           ...prev,
@@ -70,7 +87,7 @@ export const SmartRouteChat: React.FC<SmartRouteChatProps> = ({ context, onActio
         setLoading(false);
       }
     },
-    [context, loading],
+    [context, loading, onAction],
   );
 
   const handleSubmit = (e: React.FormEvent) => {

@@ -1,9 +1,13 @@
-"""Seed SQLite database from BOTH original HCMC data + research dataset"""
+"""Seed SQLite database from BOTH original HCMC data + research dataset
 
+Memory-efficient version: streams CSVs with the csv module instead of
+loading full DataFrames into pandas (577K nodes + 84K segments can exceed
+available RAM on low-memory machines).
+"""
+
+import csv
 import sys
 from pathlib import Path
-import pandas as pd
-import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -15,163 +19,183 @@ ORIG_NODES_PATH = DATA_DIR / "nodes.csv"
 ORIG_SEGMENTS_PATH = DATA_DIR / "segments.csv"
 RESEARCH_PATH = DATA_DIR / "research_train.csv"
 
+INSERT_SEGMENT_SQL = """INSERT OR IGNORE INTO segments
+   (segment_id, s_node_id, e_node_id, long_snode, lat_snode,
+    long_enode, lat_enode, length, street_id, max_velocity,
+    street_level, street_name, street_type, has_xgboost_data)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+
+
+def _to_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(v):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
 
 def seed_original_nodes(conn):
-    """Import 577K nodes from original nodes.csv"""
+    """Stream 577K nodes from original nodes.csv"""
     cur = conn.execute("SELECT COUNT(*) FROM nodes")
     if cur.fetchone()[0] > 0:
-        print(f"  Nodes already seeded ({cur.fetchone()[0] if cur.fetchone() else '?'} rows), skipping.")
+        print(f"  Nodes already seeded ({cur.fetchone()[0]:,} rows), skipping.")
         return
 
-    print(f"  Loading nodes from {ORIG_NODES_PATH}...")
-    df = pd.read_csv(ORIG_NODES_PATH)
-    print(f"  Inserting {len(df):,} nodes...")
-
-    # Batch insert
-    conn.executemany(
-        "INSERT OR IGNORE INTO nodes (node_id, longitude, latitude) VALUES (?, ?, ?)",
-        [(int(r['_id']), r['long'], r['lat']) for _, r in df.iterrows()],
-    )
+    print(f"  Streaming nodes from {ORIG_NODES_PATH}...")
+    inserted = 0
+    with open(ORIG_NODES_PATH, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        batch = []
+        for row in reader:
+            batch.append((int(row["_id"]), float(row["long"]), float(row["lat"])))
+            if len(batch) >= 10000:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO nodes (node_id, longitude, latitude) VALUES (?, ?, ?)",
+                    batch,
+                )
+                inserted += len(batch)
+                batch = []
+        if batch:
+            conn.executemany(
+                "INSERT OR IGNORE INTO nodes (node_id, longitude, latitude) VALUES (?, ?, ?)",
+                batch,
+            )
+            inserted += len(batch)
     conn.commit()
-    print(f"  Done: {len(df):,} nodes")
+    print(f"  Done: {inserted:,} nodes")
 
 
 def seed_original_segments(conn):
-    """Import 84K segments from original segments.csv with node coordinates"""
+    """Stream 84K segments from original segments.csv with node coordinates"""
     cur = conn.execute("SELECT COUNT(*) FROM segments")
     count = cur.fetchone()[0]
     if count > 10000:
         print(f"  Segments already seeded ({count:,} rows), skipping.")
         return
 
-    print(f"  Loading segments from {ORIG_SEGMENTS_PATH}...")
-    df = pd.read_csv(ORIG_SEGMENTS_PATH)
-    print(f"  Inserting {len(df):,} segments with node lookup...")
-
+    print(f"  Streaming segments from {ORIG_SEGMENTS_PATH}...")
     # Load node coordinates into memory for fast lookup
     nodes = {}
     for row in conn.execute("SELECT node_id, longitude, latitude FROM nodes"):
-        nodes[row['node_id']] = (row['longitude'], row['latitude'])
+        nodes[row["node_id"]] = (row["longitude"], row["latitude"])
+    print(f"  Node lookup loaded: {len(nodes):,} nodes")
 
-    batch = []
+    inserted = 0
     missing_nodes = 0
-    for _, r in df.iterrows():
-        s_id = int(r['_id'])
-        s_node = int(r['s_node_id'])
-        e_node = int(r['e_node_id'])
+    with open(ORIG_SEGMENTS_PATH, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        batch = []
+        for r in reader:
+            s_node = int(r["s_node_id"])
+            e_node = int(r["e_node_id"])
+            s_coord = nodes.get(s_node)
+            e_coord = nodes.get(e_node)
 
-        s_coord = nodes.get(s_node)
-        e_coord = nodes.get(e_node)
+            if not s_coord or not e_coord:
+                missing_nodes += 1
+                continue
 
-        if not s_coord or not e_coord:
-            missing_nodes += 1
-            continue
-
-        batch.append((
-            s_id,
-            s_node, e_node,
-            s_coord[0], s_coord[1],
-            e_coord[0], e_coord[1],
-            r['length'] if pd.notna(r['length']) else 0,
-            int(r['street_id']) if pd.notna(r['street_id']) else None,
-            r['max_velocity'] if pd.notna(r['max_velocity']) else None,
-            int(r['street_level']),
-            r['street_name'],
-            r['street_type'],
-            0,  # has_xgboost_data = False initially
-        ))
-
-    print(f"  Inserting {len(batch):,} segments ({missing_nodes:,} skipped due to missing nodes)...")
-    conn.executemany(
-        """INSERT OR IGNORE INTO segments
-           (segment_id, s_node_id, e_node_id, long_snode, lat_snode,
-            long_enode, lat_enode, length, street_id, max_velocity,
-            street_level, street_name, street_type, has_xgboost_data)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        batch,
-    )
+            batch.append((
+                int(r["_id"]),
+                s_node, e_node,
+                s_coord[0], s_coord[1],
+                e_coord[0], e_coord[1],
+                _to_float(r["length"]) or 0,
+                _to_int(r["street_id"]),
+                _to_float(r["max_velocity"]),
+                int(r["street_level"]),
+                r["street_name"],
+                r["street_type"],
+                0,  # has_xgboost_data = False initially
+            ))
+            if len(batch) >= 10000:
+                conn.executemany(INSERT_SEGMENT_SQL, batch)
+                inserted += len(batch)
+                batch = []
+        if batch:
+            conn.executemany(INSERT_SEGMENT_SQL, batch)
+            inserted += len(batch)
     conn.commit()
-    print(f"  Done: {len(batch):,} segments inserted")
+    print(f"  Done: {inserted:,} segments inserted ({missing_nodes:,} skipped due to missing nodes)")
 
 
 def seed_research_data(conn):
     """Import research dataset: mark segments as XGBoost-available + load traffic history"""
-    df = pd.read_csv(RESEARCH_PATH)
-    print(f"  Research dataset: {len(df):,} records, {df['segment_id'].nunique():,} unique segments")
-
-    # Mark research segments as having XGBoost data
-    research_seg_ids = df['segment_id'].unique()
-    print(f"  Marking {len(research_seg_ids):,} segments as XGBoost-available...")
-
-    # Also add any segments from research data that aren't in the original dataset
-    existing = {r['segment_id'] for r in conn.execute("SELECT segment_id FROM segments")}
+    seg_ids = set()
     new_segments = []
-    for seg_id in research_seg_ids:
-        if seg_id not in existing:
-            row = df[df['segment_id'] == seg_id].iloc[0]
-            new_segments.append((
-                int(seg_id),
-                int(row['s_node_id']), int(row['e_node_id']),
-                row['long_snode'], row['lat_snode'],
-                row['long_enode'], row['lat_enode'],
-                row['length'],
-                int(row['street_id']) if pd.notna(row['street_id']) else None,
-                row['max_velocity'] if pd.notna(row['max_velocity']) else None,
-                int(row['street_level']),
-                row['street_name'],
-                row['street_type'],
-                1,  # has_xgboost_data = True
-            ))
+    history = []
+
+    existing = {r["segment_id"] for r in conn.execute("SELECT segment_id FROM segments")}
+
+    print(f"  Streaming research data from {RESEARCH_PATH}...")
+    with open(RESEARCH_PATH, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            seg_id = int(r["segment_id"])
+            seg_ids.add(seg_id)
+
+            if seg_id not in existing and not any(s[0] == seg_id for s in new_segments):
+                new_segments.append((
+                    seg_id,
+                    int(r["s_node_id"]), int(r["e_node_id"]),
+                    float(r["long_snode"]), float(r["lat_snode"]),
+                    float(r["long_enode"]), float(r["lat_enode"]),
+                    _to_float(r["length"]) or 0,
+                    _to_int(r["street_id"]),
+                    _to_float(r["max_velocity"]),
+                    int(r["street_level"]),
+                    r["street_name"],
+                    r["street_type"],
+                    1,  # has_xgboost_data = True
+                ))
+
+            # period format: period_<hour>_<minute>
+            _, hour, minute = r["period"].split("_")
+            los_encoded = LOS_ENCODING.get(r["LOS"])
+            if los_encoded is not None:
+                history.append((
+                    seg_id, r["date"],
+                    int(hour), int(minute),
+                    int(r["weekday"]), r["LOS"], los_encoded,
+                ))
+
+    print(f"  Research dataset: {len(history):,} records, {len(seg_ids):,} unique segments")
 
     if new_segments:
         print(f"  Adding {len(new_segments):,} new segments from research data...")
-        conn.executemany(
-            """INSERT OR IGNORE INTO segments
-               (segment_id, s_node_id, e_node_id, long_snode, lat_snode,
-                long_enode, lat_enode, length, street_id, max_velocity,
-                street_level, street_name, street_type, has_xgboost_data)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            new_segments,
-        )
+        conn.executemany(INSERT_SEGMENT_SQL, new_segments)
 
     # Mark all research segments as having XGBoost data
     conn.executemany(
         "UPDATE segments SET has_xgboost_data = 1 WHERE segment_id = ?",
-        [(int(sid),) for sid in research_seg_ids],
+        [(sid,) for sid in seg_ids],
     )
     conn.commit()
 
     # Seed traffic history
     cur = conn.execute("SELECT COUNT(*) FROM traffic_history")
     if cur.fetchone()[0] > 0:
-        print(f"  Traffic history already seeded, skipping.")
+        print("  Traffic history already seeded, skipping.")
     else:
-        df_processed = df.copy()
-        period_parts = df_processed["period"].str.split("_", expand=True)
-        df_processed["hour"] = period_parts[1].astype(int)
-        df_processed["minute"] = period_parts[2].astype(int)
-        df_processed["LOS_encoded"] = df_processed["LOS"].map(LOS_ENCODING)
-
-        print(f"  Inserting {len(df_processed):,} traffic history records...")
+        print(f"  Inserting {len(history):,} traffic history records...")
         conn.executemany(
             """INSERT INTO traffic_history
                (segment_id, date, hour, minute, weekday, LOS, LOS_encoded)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    int(r["segment_id"]), r["date"],
-                    int(r["hour"]), int(r["minute"]),
-                    int(r["weekday"]), r["LOS"], int(r["LOS_encoded"]),
-                )
-                for _, r in df_processed.iterrows()
-            ],
+            history,
         )
         conn.commit()
 
     # Seed historical stats
     cur = conn.execute("SELECT COUNT(*) FROM historical_stats")
     if cur.fetchone()[0] > 0:
-        print(f"  Historical stats already seeded, skipping.")
+        print("  Historical stats already seeded, skipping.")
     else:
         print("  Computing historical stats...")
         conn.execute("""
@@ -194,7 +218,10 @@ def verify(conn):
 
     xgb_count = conn.execute("SELECT COUNT(*) FROM segments WHERE has_xgboost_data = 1").fetchone()[0]
     total = conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0]
-    print(f"  Segments with XGBoost data: {xgb_count:,} / {total:,} ({xgb_count/total*100:.1f}%)")
+    if total:
+        print(f"  Segments with XGBoost data: {xgb_count:,} / {total:,} ({xgb_count/total*100:.1f}%)")
+    else:
+        print(f"  Segments with XGBoost data: 0 / 0")
 
 
 def main():

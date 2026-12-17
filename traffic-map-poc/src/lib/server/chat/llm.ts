@@ -83,6 +83,16 @@ function buildEnhancementPrompt(
     selectedRoute
       ? `Tuyến đang chọn: ${selectedRoute.label}, ${Math.round(selectedRoute.route.durationSeconds / 60)} phút, rủi ro ${selectedRoute.analysis.riskLevel || 'unknown'}`
       : 'Tuyến đang chọn: chưa có',
+    context.departureRecommendation
+      ? [
+          'Khuyến nghị giờ xuất phát (theo từng mốc):',
+          ...context.departureRecommendation.options.map(
+            (o) =>
+              `- ${o.departureOffsetMinutes === 0 ? 'đi ngay' : `+${o.departureOffsetMinutes} phút`}: dự kiến ${Math.max(1, Math.round(o.predictedDurationSeconds / 60))} phút, trễ ${Math.max(0, Math.round(o.delaySeconds / 60))} phút, rủi ro ${o.riskLevel}, điểm kẹt ${o.congestionScore.toFixed(2)}${o.recommended ? ' [khuyến nghị]' : ''}${o.tradeOff ? ` — ${o.tradeOff}` : ''}`,
+          ),
+          `Mốc khuyến nghị: +${context.departureRecommendation.recommendedDepartureOffsetMinutes} phút. Tóm tắt: ${context.departureRecommendation.summary}`,
+        ].join('\n')
+      : 'Khuyến nghị giờ xuất phát: chưa có',
     context.visibleStats
       ? `Giao thông khung nhìn: ${context.visibleStats.visibleSegments} đoạn, ${Math.round(
           context.visibleStats.congestedRatio * 100,

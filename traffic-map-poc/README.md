@@ -7,7 +7,7 @@ SmartRoute là một ứng dụng web bản đồ giao thông thông minh cho TP
 ### Bản đồ & Tìm kiếm
 - **Bản đồ nền**: MapLibre GL với OpenStreetMap tiles, tự động fit về TP. Hồ Chí Minh
 - **Viewport-based loading**: Chỉ tải road segments trong vùng đang xem để tối ưu hiệu năng
-- **Tìm kiếm địa điểm**: Hỗ trợ geocoding qua Photon API hoặc nhập tọa độ trực tiếp
+- **Tìm kiếm địa điểm**: Nominatim (OSM) làm nguồn chính — đầy đủ POI Việt Nam (trường học, bệnh viện, chợ, tòa nhà...), kết hợp dữ liệu địa phương (84K tên đường + ~45 landmark TP.HCM với alias không dấu) làm fallback tức thì. Có cache 60s, rate-limit 1 req/s đúng policy Nominatim, cooldown breaker khi API lỗi
 - **Traffic overlay**: Tô màu segments theo mức độ LOS (Level of Service A-F)
 
 ### Chỉ đường & Phân tích
@@ -17,22 +17,37 @@ SmartRoute là một ứng dụng web bản đồ giao thông thông minh cho TP
 - **Route metrics**: Hiển thị quãng đường, ETA, các bước chỉ đường và chỉ số rủi ro
 
 ### Dự đoán giao thông
-- **Heuristic simulation**: Dự đoán LOS dựa trên giờ/ngày/cấp đường (PoC)
-- **Time-based prediction**: Xem dự đoán theo các mốc thời gian khác nhau
-- **Coverage tracking**: Hiển thị độ tin cậy của phân tích
+- **XGBoost inference thật**: Backend FastAPI chạy model đã train (23 features, lag/rolling stats) dự báo LOS cho từng segment
+- **Heuristic fallback**: Segments không có dữ liệu XGBoost (~88%) dự đoán theo giờ/ngày/cấp đường
+- **Realtime adjustment**: LOS của segment gần hotspot được điều chỉnh theo feed realtime
+- **Time-based prediction**: Xem dự đoán theo các mốc thời gian khác nhau (bây giờ, +15/+30/+60 phút, chọn giờ cụ thể)
+
+### Chatbot SmartRoute Assistant
+- **Rule-based orchestrator + LLM**: Intent detection (tư vấn giờ đi, so sánh tuyến, giải thích, hotspot, tóm tắt) trả về dữ liệu số liệu thật, LLM (OpenRouter) chỉ diễn giải lại câu chữ
+- **Tự tạo tuyến từ chat**: Hiểu các mẫu câu "từ X đến Y", "X đi Y", "X đến Y" — có dấu hoặc không dấu ("vincom đi chợ bến thành", "102 Đặng Văn Bi đi ĐH KHTN") — tự điền 2 điểm, tự tính route và **báo kết quả vào chat**
+- **Tư vấn giờ xuất phát**: So sánh 4 mốc giờ (bây giờ/+15/+30/+60) với trễ, rủi ro, điểm kẹt; khuyên đi ngay hay đợi, kèm action tự đổi đồng hồ dự báo trên bản đồ
 
 ## 🚀 Quick Start
 
 ### Yêu cầu
 - Node.js 18+
 - npm hoặc yarn
+- Python 3.11+ (cho backend FastAPI — xem [traffic-api/README.md](../traffic-api/README.md))
 
-### Cài đặt
+### 1. Chạy backend (traffic-api)
 
 ```bash
-# Clone repository
-git clone https://github.com/your-username/SmartRoute.git
-cd SmartRoute
+cd traffic-api
+pip install -r requirements.txt
+python scripts/seed_db.py        # Nạp dữ liệu CSV vào SQLite (chạy 1 lần)
+python scripts/train_model.py    # Train model XGBoost (chạy 1 lần)
+python -m uvicorn main:app --port 8000
+```
+
+### 2. Chạy frontend
+
+```bash
+cd traffic-map-poc
 
 # Install dependencies
 npm install
@@ -46,6 +61,13 @@ cp .env.example .env.local
 ```bash
 # GraphHopper API Key (lấy từ https://www.graphhopper.com/)
 GRAPHHOPPER_API_KEY=your_api_key_here
+
+# URL của backend FastAPI (mặc định http://localhost:8000)
+TRAFFIC_API_URL=http://localhost:8000
+
+# OpenRouter API Key cho chatbot LLM (tùy chọn — không có thì chat vẫn chạy rule-based)
+OPENROUTER_API_KEY=your_api_key_here
+OPENROUTER_MODEL=qwen/qwen3.6-flash
 ```
 
 ### Chạy development server
@@ -113,20 +135,25 @@ SmartRoute/
 │  (Next.js App)   │
 └────────┬─────────┘
          │
-    ┌────┴────┐
-    │ API Routes│
-    └────┬────┘
+    ┌────┴──────┐
+    │ API Routes │  (Next.js server)
+    └────┬──────┘
          │
-    ┌────┴────────────────────┐
-    │                         │
-┌───▼────────┐        ┌──────▼──────┐
-│  Local CSV │        │  External   │
-│  Data      │        │  APIs       │
-│            │        │             │
-│ segments   │        │ GraphHopper │
-│ nodes      │        │ Photon      │
-└────────────┘        └─────────────┘
+    ┌────┴─────────────────────────────┐
+    │                                  │
+┌───▼──────────┐              ┌────────▼────────┐
+│ FastAPI      │              │  External APIs  │
+│ traffic-api  │              │                 │
+│ (port 8000)  │              │  GraphHopper    │
+│  - /segments │              │  Nominatim (OSM)│
+│  - /predict  │              │  OpenRouter LLM │
+│  - /hotspots │              └─────────────────┘
+│  SQLite +    │
+│  XGBoost     │
+└──────────────┘
 ```
+
+**Tìm kiếm địa điểm** (`src/app/api/search/route.ts`): cache → local index (tên đường + landmark, trả ngay) → Nominatim (rate-limit 1 req/s, timeout 4s) → merge & dedupe. Khi Nominatim lỗi/mất mạng, cooldown breaker tạm ngắt 60s và search vẫn hoạt động với dữ liệu local.
 
 ## 📊 Nguồn dữ liệu
 
@@ -141,16 +168,15 @@ Dataset này được sử dụng trong dự án research "Research Traffic AI" 
 
 ## 🔬 PoC Notes
 
-Phiên bản hiện tại là **Proof of Concept** với một số đơn giản hóa:
-
-| Chức năng | Ý tưởng ban đầu | PoC hiện tại |
+| Chức năng | Ý tưởng ban đầu | Hiện tại |
 |-----------|-----------------|--------------|
-| AI Prediction | XGBoost model inference thật | Heuristic simulation |
-| Backend | FastAPI riêng | Next.js API routes |
-| Geocoding | Pelias self-hosted | Photon API public |
+| AI Prediction | XGBoost model inference thật | ✅ XGBoost inference thật qua FastAPI + heuristic fallback |
+| Backend | FastAPI riêng | ✅ FastAPI (`traffic-api/`) + Next.js API routes làm BFF |
+| Geocoding | Pelias self-hosted | Nominatim public (fallback local index tự dựng) |
 | Routing | Valhalla self-hosted | GraphHopper API |
 | Bản đồ nền | Vector tiles tự host | Raster tiles OSM |
-| Chatbot | LLM orchestration | Chưa triển khai |
+| Chatbot | LLM orchestration | ✅ Rule-based intent + LLM diễn giải (OpenRouter) |
+| Realtime | Feed trực tiếp | 2 hotspot demo có feed realtime |
 
 ## 🛠️ Tech Stack
 
@@ -158,17 +184,20 @@ Phiên bản hiện tại là **Proof of Concept** với một số đơn giản
 - **Language**: TypeScript
 - **Map**: MapLibre GL JS 5
 - **Routing**: GraphHopper API
-- **Geocoding**: Photon API
+- **Geocoding**: Nominatim (OSM) + local street/landmark index
+- **Backend ML**: FastAPI + XGBoost + SQLite
+- **Chatbot LLM**: OpenRouter (model tùy chọn qua `OPENROUTER_MODEL`)
 - **Styling**: CSS Modules
 
 ## 📈 Tính năng đang phát triển
 
-- [ ] Tích hợp model XGBoost inference thật
-- [ ] Self-hosted geocoding với Pelias
+- [x] Tích hợp model XGBoost inference thật
+- [x] Chatbot hỗ trợ tương tác (tư vấn giờ đi, tự tạo tuyến từ chat)
+- [x] Real-time traffic updates cho hotspot demo
+- [ ] Self-hosted geocoding với Pelias/Nominatim
 - [ ] Self-hosted routing với Valhalla
 - [ ] Vector tiles từ OSM data
-- [ ] Chatbot LLM hỗ trợ tương tác
-- [ ] Real-time traffic updates
+- [ ] Mở rộng feed realtime toàn thành phố
 
 ## 🤝 Đóng góp
 
